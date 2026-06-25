@@ -1,0 +1,194 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  BebasBocor - Real-time AWS cost anomaly detection with automated remediation.
+  Integrates AWS Cost Explorer with Datadog anomaly detection and auto-remediation.
+
+# ── Parameters ────────────────────────────────────────────────
+Parameters:
+  DatadogApiKey:
+    Type: String
+    NoEcho: true
+    MaxLength: 64
+    Description: Datadog API Key (max 64 characters)
+    ConstraintDescription: Must be a string with maximum 64 characters.
+
+  NonEssentialASGs:
+    Type: String
+    MaxLength: 2048
+    Description: >
+      Comma-separated list of non-essential Auto Scaling Group names (max 20 items).
+    AllowedPattern: "^[a-zA-Z0-9\\-_,\\s]{0,2048}$"
+    ConstraintDescription: >
+      Must be comma-separated ASG names (max 20 items), alphanumeric with hyphens and underscores.
+
+  AnomalyThresholdPercent:
+    Type: Number
+    MinValue: 1
+    MaxValue: 100
+    Default: 30
+    Description: Anomaly threshold percentage (1-100).
+    ConstraintDescription: Must be a number between 1 and 100.
+
+  DatadogWebhookSecret:
+    Type: String
+    NoEcho: true
+    Description: Shared secret for Datadog webhook signature verification.
+
+  DatadogSite:
+    Type: String
+    Default: datadoghq.com
+    Description: Datadog site domain.
+
+# ── Resources ─────────────────────────────────────────────────
+Resources:
+
+  # ── SNS Topics ──────────────────────────────────────────────
+  BebasBocorAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: BebasBocor-Alerts
+      DisplayName: BebasBocor Alert Notifications
+
+  BebasBocorEscalationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: BebasBocor-Escalation
+      DisplayName: BebasBocor Escalation Notifications
+
+  # ── Cost Extraction Lambda ──────────────────────────────────
+  CostExtractionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: BebasBocor-CostExtraction
+      Handler: handler.handler
+      Runtime: python3.12
+      CodeUri: ../lambdas/cost_extraction/
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          DD_API_KEY: !Ref DatadogApiKey
+          DD_SITE: !Ref DatadogSite
+          AWS_ACCOUNT_ID: !Ref "AWS::AccountId"
+      Policies:
+        - Statement:
+            - Sid: CostExplorerReadOnly
+              Effect: Allow
+              Action:
+                - ce:GetCostAndUsage
+                - ce:GetCostForecast
+                - ce:DescribeCostCategoryDefinition
+              Resource: "*"
+            - Sid: CloudWatchLogsWrite
+              Effect: Allow
+              Action:
+                - logs:CreateLogGroup
+                - logs:CreateLogStream
+                - logs:PutLogEvents
+              Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/CostExtraction*"
+      Events:
+        HourlySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(0 * * * ? *)"
+            Description: Trigger cost extraction every hour at minute 0
+            Enabled: true
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+              MaximumEventAgeInSeconds: 120
+
+  # ── Remediation Lambda ──────────────────────────────────────
+  RemediationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: BebasBocor-Remediation
+      Handler: handler.handler
+      Runtime: python3.12
+      CodeUri: ../lambdas/remediation/
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          DD_WEBHOOK_SECRET: !Ref DatadogWebhookSecret
+          SNS_TOPIC_ARN: !Ref BebasBocorAlertTopic
+          SNS_ESCALATION_TOPIC_ARN: !Ref BebasBocorEscalationTopic
+          NON_ESSENTIAL_ASGS: !Ref NonEssentialASGs
+      Policies:
+        - Statement:
+            - Sid: AutoScalingConditional
+              Effect: Allow
+              Action:
+                - autoscaling:UpdateAutoScalingGroup
+                - autoscaling:SetDesiredCapacity
+                - autoscaling:DescribeAutoScalingGroups
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  "aws:ResourceTag/BebasBocor:Remediable": "true"
+            - Sid: SNSPublish
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource:
+                - !Ref BebasBocorAlertTopic
+                - !Ref BebasBocorEscalationTopic
+            - Sid: CloudWatchLogsWrite
+              Effect: Allow
+              Action:
+                - logs:CreateLogGroup
+                - logs:CreateLogStream
+                - logs:PutLogEvents
+              Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/Remediation*"
+      Events:
+        WebhookApi:
+          Type: Api
+          Properties:
+            Path: /webhook/remediation
+            Method: POST
+            RestApiId: !Ref BebasBocorApi
+
+  # ── API Gateway ─────────────────────────────────────────────
+  BebasBocorApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: BebasBocor-WebhookAPI
+      StageName: prod
+      Description: API Gateway for BebasBocor Datadog webhook endpoint
+      EndpointConfiguration:
+        Type: REGIONAL
+
+  # ── CloudWatch Log Groups ───────────────────────────────────
+  CostExtractionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/CostExtraction
+      RetentionInDays: 30
+
+  RemediationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/Remediation
+      RetentionInDays: 30
+
+# ── Outputs ───────────────────────────────────────────────────
+Outputs:
+  WebhookEndpointUrl:
+    Description: HTTPS URL for Datadog webhook configuration
+    Value: !Sub "https://${BebasBocorApi}.execute-api.${AWS::Region}.amazonaws.com/prod/webhook/remediation"
+
+  CostExtractionFunctionArn:
+    Description: ARN of the Cost Extraction Lambda function
+    Value: !GetAtt CostExtractionFunction.Arn
+
+  RemediationFunctionArn:
+    Description: ARN of the Remediation Lambda function
+    Value: !GetAtt RemediationFunction.Arn
+
+  AlertTopicArn:
+    Description: SNS Topic ARN for alerts
+    Value: !Ref BebasBocorAlertTopic
+
+  EscalationTopicArn:
+    Description: SNS Topic ARN for escalations
+    Value: !Ref BebasBocorEscalationTopic
